@@ -1,8 +1,7 @@
 import difflib
+import hashlib
 import json
-import os
 import re
-import sys
 from collections import Counter
 from pathlib import Path
 from typing import Optional
@@ -97,8 +96,8 @@ class LocalMesh:
         return result
 
 
-_DEFAULT_SUPPORT_DIR = '/path/to/support'
-_DEFAULT_VISUAL_EMBED_MODEL = 'Qwen3/Qwen3-VL-Embedding-8B'
+_DEFAULT_SUPPORT_DIR = './support'
+_EMBED_REPO = Path(__file__).resolve().parent / 'stages' / 'Qwen3-VL-Embedding'
 _VISUAL_QUERY_INSTRUCTION = 'Represent this microscopy image for knowledge graph node retrieval'
 
 
@@ -143,7 +142,11 @@ class MicroWorld:
         self.fuzzy_cutoff       = fuzzy_cutoff
         self.visual_top_k_images = visual_top_k_images
         self.visual_sim_threshold = visual_sim_threshold
-        self.visual_embedding_model = visual_embedding_model or _DEFAULT_VISUAL_EMBED_MODEL
+        self.visual_embedding_model = visual_embedding_model
+        if min(max_text_entities, max_visual_entities, max_neighbors, max_2hop, visual_top_k_images) < 0:
+            raise ValueError("Retrieval limits must be nonnegative")
+        if visual_embed_batch_size < 1:
+            raise ValueError("visual_embed_batch_size must be positive")
         self.visual_embed_batch_size = visual_embed_batch_size
 
         self.alias_to_id:      dict[str, str]        = {}
@@ -159,7 +162,9 @@ class MicroWorld:
         self._vis_image_embs = None   
         self._vis_image_ids: list[str] = []
         self._vis_embedder = None      
-        self._vis_nn_cache: dict[str, list[dict]] = {}  
+        self._vis_query_cache = {}
+        self._vis_meta = {}
+        self._fuzzy_cache = {}
 
         print("[MicroWorld] loading KG...")
         self._load_kg()
@@ -179,6 +184,9 @@ class MicroWorld:
             eid  = node['entity_id']
             name = node['canonical_name']
             self.id_to_node[eid] = node
+            if node.get('node_type') == 'image':
+                self.image_to_entities[eid] = []
+                continue
             self.alias_to_id[_normalize(name)] = eid
             for alias in node.get('aliases', []):
                 self.alias_to_id[_normalize(alias)] = eid
@@ -189,26 +197,13 @@ class MicroWorld:
         with open(kg / 'graph.json') as f:
             self.graph = json.load(f)
 
-        if self.no_visually_similar:
-            dropped = 0
-            for node_id in self.graph:
-                orig = self.graph[node_id]
-                filtered = [n for n in orig if n['relation'] != 'visually_similar']
-                dropped += len(orig) - len(filtered)
-                self.graph[node_id] = filtered
-            print(f"     [ablation] 移除 {dropped} 条 visually_similar 邻接项")
-
-        img_count   = 0
-        ent_counter = Counter()
         for node_id, neighbors in self.graph.items():
-            if node_id.startswith('img_'):
-                img_count += 1
-                ents = [n['neighbor'] for n in neighbors
-                        if n['relation'] == 'shown_in']
-                self.image_to_entities[node_id] = ents
-                for eid in ents:
-                    ent_counter[eid] += 1
-
+            if node_id in self.image_to_entities or node_id.startswith('img_'):
+                self.image_to_entities[node_id] = sorted({
+                    n['neighbor'] for n in neighbors if n['relation'] == 'shown_in'
+                })
+        img_count = len(self.image_to_entities)
+        ent_counter = Counter(eid for ids in self.image_to_entities.values() for eid in ids)
         total_imgs = max(img_count, 1)
         self.entity_frequency = {
             eid: cnt / total_imgs for eid, cnt in ent_counter.items()
@@ -247,12 +242,11 @@ class MicroWorld:
 
     def _fuzzy_match_id(self, term: str) -> Optional[str]:
         norm = _normalize(term)
-        candidates = list(self.alias_to_id.keys())
-        matches = difflib.get_close_matches(norm, candidates,
-                                            n=1, cutoff=self.fuzzy_cutoff)
-        if matches:
-            return self.alias_to_id[matches[0]]
-        return None
+        key = (norm, self.fuzzy_cutoff)
+        if key not in self._fuzzy_cache:
+            matches = difflib.get_close_matches(norm, self.alias_to_id, n=1, cutoff=self.fuzzy_cutoff)
+            self._fuzzy_cache[key] = self.alias_to_id[matches[0]] if matches else None
+        return self._fuzzy_cache[key]
 
     def _match_entity_to_kg(self, surface: str) -> Optional[dict]:
         norm = _normalize(surface)
@@ -269,31 +263,52 @@ class MicroWorld:
         }
 
 
-    def _load_visual_index(self) -> bool:
+    def _load_visual_index(self) -> None:
         if self._vis_image_embs is not None:
-            return True
+            return
         import torch
         vis_dir = Path(self.support_dir) / 'visual_embeddings'
-        embs_path  = vis_dir / 'image_embs.pt'
-        index_path = vis_dir / 'index.json'
-        if not (embs_path.exists() and index_path.exists()):
-            print(f"[MicroWorld] 未找到视觉嵌入索引（{vis_dir}），视觉检索不可用。")
-            return False
-        with open(index_path) as f:
+        with (vis_dir / 'index.json').open(encoding='utf-8') as f:
             index = json.load(f)
-        self._vis_image_ids = list(index['image_ids'])
-        embs = torch.load(embs_path, map_location='cpu').float()
-        self._vis_image_embs = torch.nn.functional.normalize(embs, dim=-1)
-        print(f"[MicroWorld] 视觉索引已加载：{len(self._vis_image_ids)} 张图像，"
-              f"dim={self._vis_image_embs.shape[1]}（建库模型 {index.get('model', '?')}）")
-        return True
+        ids = index['image_ids']
+        if not ids or len(ids) != len(set(ids)) or not set(ids).issubset(self.image_to_entities):
+            raise ValueError("Image index requires unique image IDs present in this graph")
+        if index.get('image_instruction', _VISUAL_QUERY_INSTRUCTION) != _VISUAL_QUERY_INSTRUCTION:
+            raise ValueError("Query instruction differs from the S4 image instruction")
+        model = index.get('model')
+        if self.visual_embedding_model is None:
+            name = f"Qwen3-VL-Embedding-{model or '8B'}"
+            local = _EMBED_REPO / 'models' / name
+            self.visual_embedding_model = str(local) if local.is_dir() else 'Qwen/' + name
+        size = re.search(r'Embedding-(2B|8B)\b', str(self.visual_embedding_model), re.I)
+        if model and size and size[1].upper() != model:
+            raise ValueError("Query encoder size differs from S4 index")
+        embs = torch.load(vis_dir / 'image_embs.pt', map_location='cpu', weights_only=True).float()
+        if (embs.ndim != 2 or embs.shape[0] != len(ids)
+                or embs.shape[1] != index.get('dim', embs.shape[1])):
+            raise ValueError("Image vector shape does not match index")
+        norms = embs.norm(dim=1, keepdim=True)
+        if not (torch.isfinite(norms) & (norms > 0)).all():
+            raise ValueError("Invalid image vectors")
+        self._vis_rows = {key: i for i, key in enumerate(ids)}
+        count = 0
+        for key in ids:
+            for edge in self.graph.get(key, ()):
+                if edge['relation'] == 'visually_similar':
+                    if edge['neighbor'] not in self._vis_rows:
+                        raise ValueError("Stale visual edge outside the indexed corpus")
+                    count += 1
+        self._vis_meta = dict(index, adjacency_count=count)
+        self._vis_image_ids = ids
+        self._vis_image_embs = embs / norms
 
     def _load_visual_embedder(self):
         if self._vis_embedder is not None:
             return self._vis_embedder
         import sys as _sys
         import torch
-        repo = str(Path(self.visual_embedding_model).parent.parent)
+        repo = str(_EMBED_REPO if _EMBED_REPO.is_dir()
+                   else Path(self.visual_embedding_model).parent.parent)
         if repo not in _sys.path:
             _sys.path.insert(0, repo)
         from src.models.qwen3_vl_embedding import Qwen3VLEmbedder
@@ -323,34 +338,56 @@ class MicroWorld:
             {'image': p, 'instruction': _VISUAL_QUERY_INSTRUCTION}
             for p in image_paths
         ]
-        embs = embedder.process(inputs)  # process 内部已做 L2 归一化
-        return embs.detach().float().cpu()
+        embs = torch.as_tensor(embedder.process(inputs)).detach().float().cpu()
+        if embs.ndim != 2 or embs.shape[0] != len(image_paths):
+            raise ValueError("Expected one query embedding per input image")
+        norms = embs.norm(dim=1, keepdim=True)
+        if not (torch.isfinite(norms) & (norms > 0)).all():
+            raise ValueError("Invalid query vectors")
+        return embs / norms
 
-    def _nn_entities_from_emb(self, query_emb) -> list[dict]:
+    def _nn_entities_from_emb(self, query_emb, trace=None) -> list[dict]:
         import torch
-        sims = self._vis_image_embs @ query_emb  # (N,) 余弦相似度
-        k = max(1, min(self.visual_top_k_images, sims.shape[0]))
-        top_sims, top_idx = torch.topk(sims, k)
+        if not self.no_visually_similar and 'visual_edge_count' in self._vis_meta:
+            expected = self._vis_meta['visual_edge_count']
+            if expected is None or 2 * expected != self._vis_meta['adjacency_count']:
+                raise ValueError("Visual edges are out of sync with index. Rebuild S4 edges.")
+        if query_emb.shape != self._vis_image_embs.shape[1:]:
+            raise ValueError("Query encoder dimension differs from S4 image index")
+        sims = self._vis_image_embs @ query_emb
+        top_idx = torch.argsort(sims, descending=True, stable=True)[:self.visual_top_k_images]
+        top_sims = sims[top_idx]
 
-        ent_best_sim: dict[str, float] = {}
-        for sim, idx in zip(top_sims.tolist(), top_idx.tolist()):
-            if sim < self.visual_sim_threshold:
-                continue
-            img_id = self._vis_image_ids[idx]
-            for eid in self.image_to_entities.get(img_id, []):
-                if eid not in self.id_to_node:
-                    continue
-                freq = self.entity_frequency.get(eid, 0.0)
-                if freq > self.freq_skip_ratio:
-                    continue
-                if sim > ent_best_sim.get(eid, -1.0):
-                    ent_best_sim[eid] = sim
+        nearest = [self._vis_image_ids[i] for score, i in zip(top_sims.tolist(), top_idx.tolist())
+                   if score >= self.visual_sim_threshold]
+        images = set(nearest)
+        if not self.no_visually_similar:
+            for seed in nearest:
+                images.update(edge['neighbor'] for edge in self.graph.get(seed, ())
+                              if edge['relation'] == 'visually_similar')
 
-        ranked = sorted(
-            ent_best_sim.items(),
-            key=lambda kv: (-kv[1], kv[0] not in self.descriptions,
-                            self.entity_frequency.get(kv[0], 0.0)),
-        )
+        scores = {i: float(sims[self._vis_rows[i]]) for i in images}
+        ent_best_sim = {}
+        for image in images:
+            for eid in self.image_to_entities.get(image, ()):
+                if eid not in self.id_to_node or self.entity_frequency.get(eid, 0) > self.freq_skip_ratio:
+                    continue
+                ent_best_sim[eid] = max(ent_best_sim.get(eid, -float('inf')), scores[image])
+
+        def rank(item):
+            eid, cosine = item
+            has_description = bool(self._get_desc(eid))
+            return (not has_description, self.entity_frequency.get(eid, 0), -cosine, eid)
+
+        ranked = sorted(ent_best_sim.items(), key=rank)
+        if trace is not None:
+            trace.update(nearest_images=nearest, expanded_images=sorted(images.difference(nearest)),
+                         graph_threshold=self._vis_meta.get('sim_threshold'),
+                         query_threshold=self.visual_sim_threshold,
+                         query_top_k=self.visual_top_k_images,
+                         image_encoder=str(self.visual_embedding_model),
+                         candidate_count=len(ranked),
+                         selected_visual_ids=[k for k, _ in ranked[:self.max_visual_entities]])
         result = []
         for eid, sim in ranked[:self.max_visual_entities]:
             node = self.id_to_node[eid]
@@ -364,13 +401,16 @@ class MicroWorld:
             })
         return result
 
+    @property
+    def visual_adjacency_count(self):
+        self._load_visual_index()
+        return self._vis_meta['adjacency_count']
+
     def precompute_visual_nn(self, image_paths: list[str]):
-        todo = [p for p in image_paths
-                if p and p not in self._vis_nn_cache]
+        todo = [p for p in dict.fromkeys(image_paths) if p and p not in self._vis_query_cache]
         if not todo:
             return
-        if not self._load_visual_index():
-            return
+        self._load_visual_index()
         embedder = self._load_visual_embedder()
         bs = max(1, self.visual_embed_batch_size)
         for i in range(0, len(todo), bs):
@@ -378,48 +418,50 @@ class MicroWorld:
             print(f"[MicroWorld] 视觉检索编码 {i+1}~{i+len(batch)}/{len(todo)} ...", end='\r')
             embs = self._encode_query_images(embedder, batch)
             for path, emb in zip(batch, embs):
-                self._vis_nn_cache[path] = self._nn_entities_from_emb(emb)
+                self._vis_query_cache[path] = emb.clone()
         print(f"\n[MicroWorld] 视觉最近邻预计算完成：{len(todo)} 张图像。")
 
-    def _get_visual_entities(self, image_path: str) -> list[dict]:
-        if image_path in self._vis_nn_cache:
-            return self._vis_nn_cache[image_path]
-        if not self._load_visual_index():
-            return []
-        embedder = self._load_visual_embedder()
-        emb = self._encode_query_images(embedder, [image_path])[0]
-        result = self._nn_entities_from_emb(emb)
-        self._vis_nn_cache[image_path] = result
-        return result
-
+    def _get_visual_entities(self, image_path: str, trace: dict) -> list[dict]:
+        if image_path not in self._vis_query_cache:
+            self.precompute_visual_nn([image_path])
+        return self._nn_entities_from_emb(self._vis_query_cache[image_path], trace)
 
     def _get_desc(self, entity_id: str, compact: bool = False) -> str:
+        node = self.id_to_node.get(entity_id, {})
         desc = self.descriptions.get(entity_id)
-        if desc is None:
-            node = self.id_to_node.get(entity_id, {})
-            return node.get('canonical_name', entity_id)
-        text = _extract_summary(desc.get('summary', '') if isinstance(desc, dict) else desc)
-        if not text:
-            text = _extract_summary(desc)
+        if isinstance(desc, dict):
+            desc = {k: desc[k] for k in ('summary', 'description', 'definition', 'text', 'about', 'content')
+                    if k in desc}
+        text = _extract_summary(desc).strip()
+        if not text or text == node.get('canonical_name'):
+            text = _extract_summary(node.get('description')).strip()
+        if text == node.get('canonical_name'):
+            return ''
         if compact and len(text) > 120:
-            text = text[:120] + '...'
+            return text[:117] + '...'
         return text
 
-    def _get_neighbors(self, entity_id: str, exclude: set[str]) -> dict:
-        neighbors_raw = self.graph.get(entity_id, [])
-        result: dict[str, str] = {}
-        for n in neighbors_raw:
-            nid = n['neighbor']
-            rel = n['relation']
-            if nid.startswith('img_') or rel == 'shown_in':
-                continue
-            if nid in exclude:
-                continue
-            result[nid] = rel
-            if len(result) >= self.max_neighbors:
-                break
-        return result
+    def _entity_neighbors(self, eid):
+        for edge in self.graph.get(eid, ()):
+            nid = edge['neighbor']
+            if (nid != eid and nid not in self.image_to_entities
+                    and edge['relation'] not in ('shown_in', 'visually_similar')):
+                yield nid, edge['relation']
 
+    def _neighborhood(self, eid, already_shown):
+        direct = dict(self._entity_neighbors(eid))
+        visible = [(k, r) for k, r in direct.items() if k not in already_shown]
+        first = dict(visible[:self.max_neighbors])
+        second = {}
+        if not self.no_2hop and self.max_2hop > 0 and len(direct) <= 3:
+            for via in first:
+                for other, _ in self._entity_neighbors(via):
+                    if other == eid or other in direct or other in already_shown:
+                        continue
+                    second.setdefault(other, via)
+                    if len(second) >= self.max_2hop:
+                        return first, second
+        return first, second
 
     def _format_entity_block(
         self,
@@ -444,7 +486,7 @@ class MicroWorld:
             lines.append(f"  Definition: {desc}")
 
         if not self.definition_only:
-            neighbors = self._get_neighbors(eid, already_shown | {eid})
+            neighbors, hop2 = self._neighborhood(eid, already_shown)
             if neighbors:
                 lines.append("  Direct relations:")
                 for nid, rel in neighbors.items():
@@ -457,37 +499,24 @@ class MicroWorld:
                     if n_desc:
                         lines.append(f"      {n_desc[:160]}{'...' if len(n_desc)>160 else ''}")
 
-                # 2-hop
-                if not self.no_2hop and len(neighbors) < 3:
-                    hop2_shown: list[str] = []
-                    for nid in list(neighbors.keys()):
-                        hop2 = self._get_neighbors(nid,
-                                                   already_shown | {eid} | set(neighbors))
-                        for h2id, _ in list(hop2.items())[:self.max_2hop]:
-                            if h2id not in hop2_shown:
-                                hop2_shown.append(h2id)
-                        if len(hop2_shown) >= self.max_2hop:
-                            break
-                    if hop2_shown:
-                        lines.append("  Extended context (2-hop):")
-                        for h2id in hop2_shown[:self.max_2hop]:
-                            h2_node = self.id_to_node.get(h2id, {})
-                            h2_name = h2_node.get('canonical_name', h2id)
-                            h2_type = h2_node.get('node_type', 'unknown')
-                            # 找经由哪个1-hop节点
-                            via = next(
-                                (self.id_to_node.get(nid, {}).get('canonical_name', nid)
-                                 for nid in neighbors
-                                 if any(n['neighbor'] == h2id
-                                        for n in self.graph.get(nid, []))),
-                                '?'
-                            )
-                            lines.append(f"    \u25e6 {h2_name} [{h2_type}]  (via {via})")
+                if hop2:
+                    lines.append("  Extended context (2-hop):")
+                    for h2id, via in hop2.items():
+                        node2 = self.id_to_node.get(h2id, {})
+                        name2 = node2.get('canonical_name', h2id)
+                        type2 = node2.get('node_type', 'unknown')
+                        via_name = self.id_to_node.get(via, {}).get('canonical_name', via)
+                        lines.append(f"    ◦ {name2} [{type2}]  (via {via_name})")
 
         return '\n'.join(lines)
 
 
-    def build_context_from_entities(self, entities: list[str]) -> str:
+    def build_context_from_entities(self, entities: list[str], image_path: str = None) -> str:
+        return self.build_prompt('', image_path, entities=entities)['knowledge_context']
+
+    def _match_text(self, entities: list[str]) -> list[dict]:
+        if self.max_text_entities == 0:
+            return []
         matched: list[dict] = []
         seen_ids: set[str] = set()
         method_count = 0
@@ -520,7 +549,7 @@ class MicroWorld:
             if len(matched) >= self.max_text_entities:
                 break
 
-        return self._build_context_text(matched)
+        return matched
 
     def _build_context_text(self, matched_entities: list[dict]) -> str:
         if not matched_entities:
@@ -546,13 +575,10 @@ class MicroWorld:
             ctx = ctx[:self.max_context_chars] + '\n...[truncated]'
         return ctx
 
-    def build_prompt(self, question: str, image_path: str = None) -> dict:
-        matched: list[dict] = []
-        seen_ids: set[str]  = set()
-        method_count = 0
-
-        if not self.no_nlp:
-            candidates: list[str] = []
+    def build_prompt(self, question: str, image_path: str = None, *,
+                     entities: Optional[list[str]] = None) -> dict:
+        candidates = entities if entities is not None else []
+        if entities is None and not self.no_nlp:
             if self._nlp is not None:
                 candidates = self._nlp.extract(question)
             else:
@@ -563,35 +589,17 @@ class MicroWorld:
                         if _is_valid_term(phrase):
                             candidates.append(phrase)
 
-            for surface in candidates:
-                if not _is_valid_term(surface):
-                    continue
-                hit = self._match_entity_to_kg(surface)
-                if hit is None:
-                    continue
-                eid = hit['entity_id']
-                if eid in seen_ids:
-                    continue
-                freq = self.entity_frequency.get(eid, 0.0)
-                if freq > self.freq_skip_ratio:
-                    continue
-                if hit['node_type'] == 'method':
-                    if method_count >= self.max_method_entities:
-                        continue
-                    method_count += 1
-                seen_ids.add(eid)
-                matched.append({
-                    'surface':       surface,
-                    'entity_id':     eid,
-                    'canonical_name': hit['canonical_name'],
-                    'node_type':     hit['node_type'],
-                    'source':        'text',
-                })
-                if len(matched) >= self.max_text_entities:
-                    break
-
+        matched = self._match_text(candidates)
+        seen_ids = {e['entity_id'] for e in matched}
+        trace = dict(
+            mode='two-pass' if entities is not None else 'single-pass',
+            visual_edges_enabled=not self.no_visually_similar,
+            max_visual_entities=self.max_visual_entities,
+            max_2hop=0 if self.no_2hop else self.max_2hop,
+            nearest_images=[], expanded_images=[], candidate_count=0, selected_visual_ids=[],
+        )
         if image_path and self.max_visual_entities > 0:
-            vis_ents = self._get_visual_entities(image_path)
+            vis_ents = self._get_visual_entities(image_path, trace)
             for vent in vis_ents:
                 if vent['entity_id'] not in seen_ids:
                     seen_ids.add(vent['entity_id'])
@@ -603,7 +611,9 @@ class MicroWorld:
         if knowledge_context:
             prompt = knowledge_context + '\n\n' + question
 
+        trace['prompt_sha256'] = hashlib.sha256(prompt.encode('utf-8')).hexdigest()
         return {
+            'retrieval':         trace,
             'prompt':            prompt,
             'image_path':        image_path,
             'matched_entities':  matched,

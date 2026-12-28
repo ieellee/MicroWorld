@@ -137,7 +137,7 @@ Output: `support/entity_similarity_sorted.json`, `support/image_similarity_sorte
 
 ## Using MicroWorld for Retrieval
 
-Once the KG is built (at minimum S0–S3 are required), use `microworld.py` for inference-time knowledge retrieval:
+Text retrieval requires S0–S3. Image retrieval also needs the matching S4 index and query encoder.
 
 ```python
 from microworld import MicroWorld
@@ -160,8 +160,36 @@ print(result["knowledge_context"]) # Raw knowledge block
 
 ```python
 entities = ["mitochondria", "cryo-electron tomography", "inner membrane"]
-context = mw.build_context_from_entities(entities)
+result = mw.build_prompt(
+    question="What structure is shown by cryo-ET in this neuron?",
+    image_path="/path/to/image.png",
+    entities=entities,
+)
+context = result["knowledge_context"]
+print(result["retrieval"])
 ```
+
+Submit the original image and `result["prompt"]` in a fresh answer turn. Calling
+`mw.build_context_from_entities(entities)` without an image retains text-only retrieval.
+
+## Reproducible retrieval and scoring
+
+Use separate output directories for each run. To rebuild the visual graph from
+matching cached S4 vectors, run the first command on a copy of the support directory.
+It replaces the visual edges and refreshes the adjacency list and index metadata.
+The query encoder must match the encoder used to build the index.
+
+```bash
+python stages/microWorld_s4.py --support_dir ./support_rerun --skip_images --skip_entities --sim_threshold 0.85
+python prepare_ablation.py --support-dir ./support_rerun --round1 round1.jsonl --output-dir runs/prompts
+python score_predictions.py --benchmark microvqa --run-id hop3_on_r1 gold.jsonl predictions.jsonl
+python sample_corpus.py --input corpus.jsonl --pool corpus-v1 --seed 42 --count 5000 --output-dir runs/subset
+python -B -m unittest discover -s tests -v
+```
+
+- Each Round-1 row needs a unique string `id`, `question`, `image_path` and an `entities` list of up to eight strings. The exporter writes six sets of prompts and a manifest with per-condition change counts. Run answer generation separately.
+- Keep answers in a separate file with `id`, `task` and `answer`. Prediction rows need `id`, `run_id` and `prediction`. Use matching option labels and represent failed predictions as null. Scores use question counts for each task and the overall result. Use `--subset` only for a deliberately partial evaluation.
+- The sampler shuffles sorted, unique string IDs with a local random generator and saves the selected IDs and file digests. Each sample is a prefix of that shuffle for a fixed corpus, seed and Python version.
 
 **CLI debug tool:**
 
@@ -174,8 +202,11 @@ python microworld.py "cryo-EM mitochondria" --support_dir ./support
 
 ```
 MicroWorld/
+├── microworld.py
+├── prepare_ablation.py
+├── score_predictions.py
+├── sample_corpus.py
 ├── stages/
-│   ├── microworld.py          # KG retrieval module (used at inference time)
 │   ├── microWorld_s0.py       # S0: Data preparation
 │   ├── microWorld_s1.py       # S1: Entity + relation extraction
 │   ├── microWorld_s2.py       # S2: KG construction
@@ -202,7 +233,9 @@ MicroWorld/
 | `max_visual_entities` | 3 | Max entities retrieved from image |
 | `max_context_chars` | 6000 | Max characters in knowledge context |
 | `freq_skip_ratio` | 0.08 | Skip entities appearing in >8% of images (too generic) |
-| `no_nlp` | False | Skip scispaCy NER (use alias matching only) |
+| `no_nlp` | False | Skip the local text extractor. Explicit Round-1 entities still work. |
+| `no_visually_similar` | False | Disable only image-to-image expansion. Retain direct nearest images. |
+| `visual_sim_threshold` | 0.5 | Query-to-image threshold. S4 builds image-to-image edges at 0.85 by default. |
 | `no_2hop` | False | Disable 2-hop neighbor expansion |
 | `definition_only` | False | Only show entity definitions, skip relations |
 

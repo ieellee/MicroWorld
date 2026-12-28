@@ -1,28 +1,23 @@
 import argparse
+import hashlib
 import json
 import sys
 from collections import defaultdict
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import torch
 
 SUPPORT_DIR  = Path(__file__).parent / "support"
-KG_DIR       = SUPPORT_DIR / "KG"
-VIS_DIR      = SUPPORT_DIR / "visual_embeddings"
-INDEX_PATH   = SUPPORT_DIR / "dataset_index.json"
-NODES_PATH   = KG_DIR / "nodes.json"
-EDGES_PATH   = KG_DIR / "edges.json"
-GRAPH_PATH   = KG_DIR / "graph.json"
+IMAGE_INSTRUCTION = "Represent this microscopy image for knowledge graph node retrieval"
 
 MODEL_PATHS = {
     '2B': str(Path(__file__).parent / "Qwen3-VL-Embedding" / "models" / "Qwen3-VL-Embedding-2B"),
     '8B': str(Path(__file__).parent / "Qwen3-VL-Embedding" / "models" / "Qwen3-VL-Embedding-8B"),
 }
 
-sys.path.insert(0, str(Path(__file__).parent / "Qwen3-VL-Embedding"))
-
-
 def load_embedder(model_size: str, device: str):
+    sys.path.insert(0, str(Path(__file__).parent / "Qwen3-VL-Embedding"))
     from src.models.qwen3_vl_embedding import Qwen3VLEmbedder
     model_path = MODEL_PATHS[model_size]
     print(f"[S4] ：{model_path}  (device={device})")
@@ -62,7 +57,7 @@ def embed_images(embedder, image_paths: list[str], captions: list[str],
 
         img_inputs = [
             {"image": p,
-             "instruction": "Represent this microscopy image for knowledge graph node retrieval"}
+             "instruction": IMAGE_INSTRUCTION}
             for p in batch_paths
         ]
         mixed_inputs = [
@@ -106,6 +101,15 @@ def compute_visually_similar_edges(
 ) -> list[tuple[str, str]]:
 
     n = len(image_ids)
+    if image_embs.ndim != 2 or image_embs.shape[0] != n or len(set(image_ids)) != n:
+        raise ValueError("Expected one image embedding per unique image ID")
+    if not -1 <= threshold <= 1 or chunk_size < 1:
+        raise ValueError("Invalid threshold or chunk size")
+    image_embs = image_embs.float()
+    norms = image_embs.norm(dim=1, keepdim=True)
+    if not (torch.isfinite(norms) & (norms > 0)).all():
+        raise ValueError("Non-finite or zero image vector")
+    image_embs = image_embs / norms
     pairs: list[tuple[str, str]] = []
 
     for i in range(0, n, chunk_size):
@@ -118,148 +122,139 @@ def compute_visually_similar_edges(
             for r, c in zip(rows.tolist(), cols.tolist()):
                 global_i = i + r
                 global_j = j + c
-                if global_i < global_j:  # 
+                if global_i < global_j:
                     pairs.append((image_ids[global_i], image_ids[global_j]))
 
     print(f"[S4]  {len(pairs)}  visually_similar （threshold={threshold}）")
     return pairs
 
 
+def replace_visual_edges(edges_path, image_ids, pairs):
+    graph_path = edges_path.with_name("graph.json")
+    if edges_path == graph_path:
+        raise ValueError("edges and graph must have different paths")
+    with edges_path.open(encoding="utf-8") as f:
+        edges = [e for e in json.load(f) if e["relation_type"] != "visually_similar"]
+    next_id = max((e["relation_id"] for e in edges), default=-1) + 1
+    edges.extend(dict(src_id=a, dst_id=b, relation_type="visually_similar", relation_id=i)
+                 for i, (a, b) in enumerate(pairs, next_id))
+    graph = defaultdict(list)
+    for image_id in image_ids:
+        graph[image_id] = []
+    for edge in edges:
+        a, b, rel = edge["src_id"], edge["dst_id"], edge["relation_type"]
+        graph[a].append({"neighbor": b, "relation": rel})
+        if rel != "shown_in":
+            graph[b].append({"neighbor": a, "relation": rel})
+    with TemporaryDirectory(dir=edges_path.parent) as tmp:
+        for path, obj in [(edges_path, edges), (graph_path, graph)]:
+            with (Path(tmp) / path.name).open("w", encoding="utf-8") as f:
+                json.dump(obj, f, ensure_ascii=False, indent=2)
+        for path in (edges_path, graph_path):
+            (Path(tmp) / path.name).replace(path)
+    print(f"[S4] {graph_path}: {len(pairs)} visually_similar edges")
+
+
 def main():
     parser = argparse.ArgumentParser(description="MicroWorld S4")
-    parser.add_argument('--model',         default='2B', choices=['2B', '8B'],
-                        help='2B')
-    parser.add_argument('--device',        default='cuda:0')
-    parser.add_argument('--batch',         type=int, default=4,
-                        help='')
-    parser.add_argument('--sim_threshold', type=float, default=0.85,
-                        help='')
-    parser.add_argument('--skip_images',   action='store_true',
-                        help='')
-    parser.add_argument('--skip_entities', action='store_true',
-                        help='')
-    parser.add_argument('--skip_edges',    action='store_true',
-                        help=' visually_similar ')
-    parser.add_argument('--support_dir', default=None,
-                        help='KG support ')
-    parser.add_argument('--index',   default=str(INDEX_PATH))
-    parser.add_argument('--nodes',   default=str(NODES_PATH))
-    parser.add_argument('--edges',   default=str(EDGES_PATH))
-    parser.add_argument('--vis_dir', default=str(VIS_DIR))
+    parser.add_argument('--model', choices=['2B', '8B'], help="Default 2B or cached image encoder")
+    parser.add_argument('--device', default='cuda:0')
+    parser.add_argument('--batch', type=int, default=4)
+    parser.add_argument('--sim_threshold', type=float, default=0.85)
+    parser.add_argument('--skip_images', action='store_true', help="Reuse indexed image vectors")
+    parser.add_argument('--skip_entities', action='store_true')
+    parser.add_argument('--skip_edges', action='store_true', help="Leave edges and graph untouched")
+    parser.add_argument('--support_dir', type=Path, default=SUPPORT_DIR)
+    for key in ("index", "nodes", "edges", "vis_dir"):
+        parser.add_argument("--" + key, type=Path)
     args = parser.parse_args()
+    if not -1 <= args.sim_threshold <= 1 or args.batch <= 0:
+        parser.error("Expected -1 <= sim_threshold <= 1 and batch > 0")
+    if args.skip_images and args.skip_entities and args.skip_edges:
+        return
 
-    if args.support_dir:
-        sd = Path(args.support_dir)
-        if args.index   == str(INDEX_PATH): args.index   = str(sd / "dataset_index.json")
-        if args.nodes   == str(NODES_PATH): args.nodes   = str(sd / "KG" / "nodes.json")
-        if args.edges   == str(EDGES_PATH): args.edges   = str(sd / "KG" / "edges.json")
-        if args.vis_dir == str(VIS_DIR):    args.vis_dir = str(sd / "visual_embeddings")
+    sd = args.support_dir
+    vis_dir = args.vis_dir or sd / 'visual_embeddings'
+    edges_path = args.edges or sd / 'KG' / 'edges.json'
+    with (args.index or sd / 'dataset_index.json').open(encoding="utf-8") as f:
+        rows = [r for r in json.load(f) if r.get('valid', True)]
+    with (args.nodes or sd / 'KG' / 'nodes.json').open(encoding="utf-8") as f:
+        nodes = [n for n in json.load(f) if n['node_type'] != 'image']
+    image_ids = [r['id'] for r in rows]
+    paths = [r['image_path'] for r in rows]
+    captions = [r.get('caption', '') for r in rows]
+    if not image_ids or not all(image_ids) or len(set(image_ids)) != len(image_ids):
+        raise ValueError("Dataset needs nonempty, unique image IDs")
+    entity_ids = [n['entity_id'] for n in nodes]
+    names = [n['canonical_name'] for n in nodes]
+    manifest = hashlib.sha256(json.dumps([image_ids, paths, captions]).encode()).hexdigest()
+    entity_manifest = hashlib.sha256(json.dumps([entity_ids, names]).encode()).hexdigest()
 
-    vis_dir = Path(args.vis_dir)
     vis_dir.mkdir(parents=True, exist_ok=True)
+    index_path = vis_dir / 'index.json'
+    old = json.loads(index_path.read_text(encoding="utf-8")) if index_path.exists() else {}
+    img_path = vis_dir / 'image_embs.pt'
+    reuse = args.skip_images and (img_path.exists() or not args.skip_edges)
+    model = args.model or (old.get("model") if reuse else None) or "2B"
+    if reuse:
+        if (model not in MODEL_PATHS or old.get("image_ids") != image_ids or old.get("model") != model
+                or old.get("image_manifest_sha256", manifest) != manifest
+                or old.get("image_instruction", IMAGE_INSTRUCTION) != IMAGE_INSTRUCTION):
+            raise ValueError("Cached image metadata differs, rerun without --skip_images")
+        if "image_manifest_sha256" not in old:
+            print("[S4] Legacy index, verify paths, captions and image content before reuse")
+        image_embs = torch.load(img_path, map_location="cpu", weights_only=True)
+        if image_embs.ndim != 2 or tuple(image_embs.shape) != (len(image_ids), old.get("dim")):
+            raise ValueError("Cached image vectors do not match the index")
+    else:
+        image_embs = None
 
-    # ──  ─────────────────────────────────────────────────────────────
-    with open(args.index, encoding='utf-8') as f:
-        index_data: list[dict] = json.load(f)
-    with open(args.nodes, encoding='utf-8') as f:
-        nodes: list[dict] = json.load(f)
-
-    image_ids    = [r['id']           for r in index_data if r.get('valid', True)]
-    image_paths  = [r['image_path']   for r in index_data if r.get('valid', True)]
-    captions     = [r.get('caption', '') for r in index_data if r.get('valid', True)]
-
-    entity_nodes = [n for n in nodes if n['node_type'] != 'image']
-    entity_ids   = [n['entity_id']     for n in entity_nodes]
-    entity_names = [n['canonical_name'] for n in entity_nodes]
-
-    print(f"[S4] ：{len(image_ids)}，：{len(entity_ids)}")
-
-    # ──  ─────────────────────────────────────────────────────────
-    embedder = load_embedder(args.model, args.device)
-    # embedder = load_embedder(args.model, "cuda:7")
-    dim = None
-
-    # ──  ─────────────────────────────────────────────────────────────
-    image_embs = None
+    write_entities = bool(names) and not args.skip_entities
+    if write_entities or not args.skip_images:
+        embedder = load_embedder(model, args.device)
     if not args.skip_images:
-        print(f"[S4]  ...")
-        image_embs, mixed_embs = embed_images(
-            embedder, image_paths, captions, args.batch, args.device
-        )
-        dim = image_embs.shape[1]
-        torch.save(image_embs,  vis_dir / 'image_embs.pt')
-        torch.save(mixed_embs,  vis_dir / 'image_mixed_embs.pt')
-        print(f"[S4] ，shape={image_embs.shape}")
+        image_embs, mixed = embed_images(embedder, paths, captions, args.batch, args.device)
+        if image_embs.ndim != 2 or image_embs.shape[0] != len(rows) or mixed.shape != image_embs.shape:
+            raise ValueError("Encoder output does not match the image manifest")
+    dim = image_embs.shape[1] if image_embs is not None else None
+    if write_entities:
+        entities = embed_entities(embedder, names, args.batch, args.device)
+        if (entities.ndim != 2 or entities.shape[0] != len(names)
+                or (dim is not None and entities.shape[1] != dim)):
+            raise ValueError("Inconsistent entity embedding dimensions")
+        dim = entities.shape[1]
+    elif (not (vis_dir / 'entity_embs.pt').exists() or old.get("entity_ids") != entity_ids
+          or old.get("entity_manifest_sha256", entity_manifest) != entity_manifest
+          or old.get("model") != model or old.get("dim") != dim):
+        entity_ids = []
 
-    # ──  ─────────────────────────────────────────────────────────────
-    if not args.skip_entities and entity_names:
-        print(f"[S4]  ...")
-        entity_embs = embed_entities(
-            embedder, entity_names, args.batch, args.device
-        )
-        if dim is None:
-            dim = entity_embs.shape[1]
-        torch.save(entity_embs, vis_dir / 'entity_embs.pt')
-        print(f"[S4] ，shape={entity_embs.shape}")
-
-    # ──  ─────────────────────────────────────────────────────────────
-    index_info = {
-        'image_ids':  image_ids,
-        'entity_ids': entity_ids,
-        'dim':        dim,
-        'model':      args.model,
-    }
-    with open(vis_dir / 'index.json', 'w', encoding='utf-8') as f:
-        json.dump(index_info, f, ensure_ascii=False, indent=2)
-
-    # ── visually_similar  ───────────────────────────────────────────────────
-    if not args.skip_edges and image_embs is not None:
-        print(f"[S4]  visually_similar （threshold={args.sim_threshold}）...")
-        sim_pairs = compute_visually_similar_edges(
-            image_embs, image_ids, args.sim_threshold
-        )
-
-        if sim_pairs:
-            # 
-            with open(args.edges, encoding='utf-8') as f:
-                edges: list[dict] = json.load(f)
-
-            # 
-            existing = {(e['src_id'], e['dst_id'], e['relation_type'])
-                        for e in edges}
-            next_rid = max((e['relation_id'] for e in edges), default=-1) + 1
-            new_edges_count = 0
-            for img_i, img_j in sim_pairs:
-                key = (img_i, img_j, 'visually_similar')
-                if key not in existing:
-                    existing.add(key)
-                    edges.append({
-                        'src_id':        img_i,
-                        'dst_id':        img_j,
-                        'relation_type': 'visually_similar',
-                        'relation_id':   next_rid,
-                    })
-                    next_rid += 1
-                    new_edges_count += 1
-
-            with open(args.edges, 'w', encoding='utf-8') as f:
-                json.dump(edges, f, ensure_ascii=False, indent=2)
-
-            #  graph.json
-            graph: dict = defaultdict(list)
-            for edge in edges:
-                s, d, r = edge['src_id'], edge['dst_id'], edge['relation_type']
-                graph[s].append({'neighbor': d, 'relation': r})
-                if r != 'shown_in':
-                    graph[d].append({'neighbor': s, 'relation': r})
-            with open(GRAPH_PATH, 'w', encoding='utf-8') as f:
-                json.dump(dict(graph), f, ensure_ascii=False, indent=2)
-
-            print(f"[S4]  {new_edges_count}  visually_similar ")
-
-    print(f"\n[S4] 。")
-    print(f"     visual_embeddings/ : {vis_dir}")
-    print(f"\n[S4] ：python microWorld_s5.py")
+    meta = dict(
+        image_ids=image_ids if image_embs is not None else [], entity_ids=entity_ids,
+        dim=dim, model=model, image_instruction=IMAGE_INSTRUCTION,
+        model_name_or_path=old.get("model_name_or_path") if reuse else MODEL_PATHS[model],
+        visual_edge_count=old.get("visual_edge_count") if reuse else None,
+        sim_threshold=old.get("sim_threshold") if reuse else None,
+    )
+    if not args.skip_images or (reuse and "image_manifest_sha256" in old):
+        meta["image_manifest_sha256"] = manifest
+    if entity_ids and (write_entities or "entity_manifest_sha256" in old):
+        meta["entity_manifest_sha256"] = entity_manifest
+    with TemporaryDirectory(dir=vis_dir) as tmp:
+        tmp = Path(tmp)
+        if not args.skip_images:
+            torch.save(image_embs, tmp / img_path.name)
+            torch.save(mixed, tmp / 'image_mixed_embs.pt')
+        if write_entities:
+            torch.save(entities, tmp / 'entity_embs.pt')
+        if not args.skip_edges:
+            pairs = compute_visually_similar_edges(image_embs, image_ids, args.sim_threshold)
+            replace_visual_edges(edges_path, image_ids, pairs)
+            meta.update(sim_threshold=args.sim_threshold, visual_edge_count=len(pairs))
+        for path in tmp.glob("*.pt"):
+            path.replace(vis_dir / path.name)
+        (tmp / 'index.json').write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        (tmp / 'index.json').replace(index_path)
+    print(f"[S4] {index_path}")
 
 
 if __name__ == '__main__':
